@@ -38,17 +38,19 @@ const NO_ENV: NodeJS.ProcessEnv = {}
 
 test('the row schema fills the code-side defaults and leaves absent keys absent', () => {
   const filled = Config({ serviceAccountFile: accountPath, project: 'p' })
-  assert.equal(filled.location, 'global')
-  assert.equal(filled.contextWindow, 200_000)
-  assert.equal(filled.maxTokens, 32_000)
-  assert.equal(filled.streamIdleTimeoutMs, DEFAULT_STREAM_IDLE_TIMEOUT_MS)
+  const val = (v: unknown) => (v as { get(): unknown }).get()
+  assert.equal(val(filled.location), 'global')
+  assert.equal(val(filled.contextWindow), 200_000)
+  assert.equal(val(filled.maxTokens), 32_000)
+  assert.equal(val(filled.streamIdleTimeoutMs), DEFAULT_STREAM_IDLE_TIMEOUT_MS)
   // Neither catalog has a code-side default, so an omitted one materializes
   // empty and `resolveConfig`'s `length === 0` branch keeps the built-in list.
-  assert.deepEqual(filled.models, [])
-  assert.deepEqual(filled.geminiModels, [])
+  assert.deepEqual(val(filled.models), [])
+  assert.deepEqual(val(filled.geminiModels), [])
   // A mounted row carries the volatile stamp as a live reference; `resolveConfig`
   // takes the plain row, which is what the loader hands it after unwrapping.
-  const { revalidatedAt: _revalidation, ...plain } = filled
+  const { revalidatedAt: _revalidation, ...row } = filled
+  const plain = Object.fromEntries(Object.entries(row).map(([k, v]) => [k, val(v)]))
   assert.deepEqual(resolveConfig(plain, NO_ENV).anthropic.models, DEFAULT_MODELS)
   assert.throws(() => Config({ contextWindow: 0 }), /contextWindow/)
   assert.throws(() => Config({ streamIdleTimeoutMs: MAX_TIMER_DELAY_MS + 1 }), /streamIdleTimeoutMs/)
@@ -110,7 +112,7 @@ test('the project falls back to the launch environment before the file', () => {
 })
 
 test('a missing credential, a missing project, and a bad region each fail loudly', () => {
-  assert.throws(() => resolveConfig({}, NO_ENV), /no service account configured/)
+  assert.throws(() => resolveConfig({}, NO_ENV), /no credentials configured/)
   assert.throws(
     () => resolveConfig({ serviceAccountFile: join(dir, 'absent.json') }, NO_ENV),
     /cannot read service account file/,
@@ -170,4 +172,23 @@ test('apply registers both routes and logs what it read', () => {
   assert.match(String(logs[0]), /google-vertex-gemini/)
   assert.match(String(logs[0]), /google-vertex-deepseek/)
   assert.match(String(logs[0]), /example-project/)
+})
+
+test('apiKey registers only Gemini and ignores GOOGLE_APPLICATION_CREDENTIALS when serviceAccountFile is omitted', () => {
+  const resolved = resolveConfig(
+    { apiKey: 'AQ.express-key' },
+    { GOOGLE_APPLICATION_CREDENTIALS: join(dir, 'nonexistent.json') },
+  )
+  assert.equal(resolved.gemini.apiKey, 'AQ.express-key')
+  assert.equal(resolved.gemini.project, '')
+  assert.equal(resolved.serviceAccountFile, undefined)
+
+  const registered: string[][] = []
+  const ctx = {
+    llm: { registerAdapter: (providers: string[]) => { registered.push(providers); return () => {} } },
+    logger: { info: () => {}, warn: () => {} },
+  } as unknown as HostContext
+
+  apply(ctx, Config({ apiKey: 'AQ.express-key' }))
+  assert.deepEqual(registered, [[GEMINI_PROVIDER]])
 })
