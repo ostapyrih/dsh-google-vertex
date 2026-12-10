@@ -1,27 +1,3 @@
-/**
- * dsh-google-vertex: use Google-hosted models from Vertex AI inside DeepSeek
- * Harness, authenticated with a service-account file.
- *
- * Two capabilities, one configuration row: an `ctx.llm` provider adapter for
- * Vertex's Anthropic publisher endpoint (Claude) and one for its Google
- * publisher endpoint (Gemini). Registering them makes both routes selectable in
- * the Web client's model picker, because `buildModelCatalog()` enumerates
- * `ctx.llm.listProviders()` and asks each adapter for `listModels()` /
- * `resolveModel()`.
- *
- * A third: the `google-vertex` settings namespace. The Gemini adapter discovers
- * its catalog at runtime behind a five-minute cache, and a browser half has no
- * other way to reach this process, so the namespace's one write (the Refresh
- * control on this plugin's row page under Plugins) is what drops that cache
- * on demand.
- *
- * The credential is the service-account JSON itself: a path in configuration,
- * or `GOOGLE_APPLICATION_CREDENTIALS` in the launch environment. Nothing is
- * copied into the harness credential store, and the file is read once at mount
- * so a typo fails loudly instead of on the first message.
- *
- * @module dsh-google-vertex
- */
 import type { Volatile } from '@deepseek-ai/cordis';
 import Schema from '@deepseek-ai/schemastery';
 import type { VertexAnthropicConfig, VertexModel } from './adapter.ts';
@@ -68,6 +44,8 @@ export declare const DEFAULT_MAX_TOKENS = 32000;
  * adapter configuration.
  */
 export interface Config {
+    /** Vertex AI Express / project API key; defaults to `GOOGLE_CLOUD_API_KEY`. */
+    readonly apiKey: Volatile<string | undefined>;
     /** Service-account JSON path, `~` allowed; defaults to `GOOGLE_APPLICATION_CREDENTIALS`. */
     readonly serviceAccountFile: Volatile<string | undefined>;
     /**
@@ -97,6 +75,8 @@ export interface Config {
      * holding the turn open forever.
      */
     readonly streamIdleTimeoutMs: Volatile<number>;
+    /** Default reasoning effort for Gemini models (`low`, `medium`, `high`). */
+    readonly reasoningEffort: Volatile<string>;
     /**
      * Stamp written by the Refresh control; absent until the first manual refresh.
      * Volatile in the schema, so the settings document (which accepts only
@@ -120,6 +100,7 @@ export type Options = {
  * absent one and replaces with the built-in list.
  */
 export declare const Config: Schema<Schemastery.ObjectS<NoInfer<{
+    apiKey: Schema<string, string, "volatile">;
     serviceAccountFile: Schema<string, string, "volatile">;
     project: Schema<string, string, "volatile">;
     location: Schema<string, string, "volatile-defined">;
@@ -129,8 +110,10 @@ export declare const Config: Schema<Schemastery.ObjectS<NoInfer<{
     contextWindow: Schema<number, number, "volatile-defined">;
     maxTokens: Schema<number, number, "volatile-defined">;
     streamIdleTimeoutMs: Schema<number, number, "volatile-defined">;
+    reasoningEffort: Schema<string, string, "volatile-defined">;
     revalidatedAt: Schema<string, string, "volatile">;
 }>>, Schemastery.ObjectT<NoInfer<{
+    apiKey: Schema<string, string, "volatile">;
     serviceAccountFile: Schema<string, string, "volatile">;
     project: Schema<string, string, "volatile">;
     location: Schema<string, string, "volatile-defined">;
@@ -140,15 +123,18 @@ export declare const Config: Schema<Schemastery.ObjectS<NoInfer<{
     contextWindow: Schema<number, number, "volatile-defined">;
     maxTokens: Schema<number, number, "volatile-defined">;
     streamIdleTimeoutMs: Schema<number, number, "volatile-defined">;
+    reasoningEffort: Schema<string, string, "volatile-defined">;
     revalidatedAt: Schema<string, string, "volatile">;
 }>>, "plain">;
-/** Validated configuration plus the file it was read from. */
+/** Validated configuration plus the credential source it was read from. */
 interface ResolvedConfig {
     readonly anthropic: VertexAnthropicConfig;
     readonly gemini: GeminiAdapterConfig;
-    readonly deepseek: DeepSeekAdapterConfig;
+    readonly deepseek: DeepSeekAdapterConfig | undefined;
+    /** Vertex AI API key, when configured. */
+    readonly apiKey?: string;
     /** Absolute path of the service-account file, for the mount log line. */
-    readonly serviceAccountFile: string;
+    readonly serviceAccountFile?: string;
 }
 /**
  * Validate and normalize one configuration row.
@@ -161,7 +147,7 @@ interface ResolvedConfig {
  */
 export declare function resolveConfig(config?: Options, env?: NodeJS.ProcessEnv): ResolvedConfig;
 /**
- * Mount all three adapters.
+ * Mount the configured adapters.
  * @param ctx - host context; `ctx.llm` must be mounted (`inject` guarantees it).
  * @param config - this plugin's row, as the schema emits it.
  */

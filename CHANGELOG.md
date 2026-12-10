@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.0] - 2026-12-10
+
+### Added
+- **GUI settings for plugin configuration**: all configuration fields are volatile and editable in the DeepSeek Harness settings panel (English and Chinese labels); adapters are re-registered on config changes.
+- **Vertex AI Express and project-scoped API keys for Gemini**: new optional `apiKey` option (falls back to `GOOGLE_CLOUD_API_KEY`), sent via `x-goog-api-key`. Works without a project (Express mode) or with a project/location for `global`-only models. In API-key mode only `google-vertex-gemini` is registered and `v1beta1` model discovery is skipped. Thanks to @NoFires for the contribution.
+
 ## [0.16.4] - 2026-11-05
 
 ### Fixed

@@ -103,6 +103,8 @@ export const DEFAULT_MAX_TOKENS = 32_000
  * adapter configuration.
  */
 export interface Config {
+  /** Vertex AI Express / project API key; defaults to `GOOGLE_CLOUD_API_KEY`. */
+  readonly apiKey: Volatile<string | undefined>
   /** Service-account JSON path, `~` allowed; defaults to `GOOGLE_APPLICATION_CREDENTIALS`. */
   readonly serviceAccountFile: Volatile<string | undefined>
   /**
@@ -132,6 +134,8 @@ export interface Config {
    * holding the turn open forever.
    */
   readonly streamIdleTimeoutMs: Volatile<number>
+  /** Default reasoning effort for Gemini models (`low`, `medium`, `high`). */
+  readonly reasoningEffort: Volatile<string>
   /**
    * Stamp written by the Refresh control; absent until the first manual refresh.
    * Volatile in the schema, so the settings document (which accepts only
@@ -155,6 +159,7 @@ export type Options = { [K in keyof Config]?: Config[K] extends Volatile<infer T
  * absent one and replaces with the built-in list.
  */
 export const Config = Schema.object({
+  apiKey: Schema.string().volatile(),
   serviceAccountFile: Schema.string().volatile(),
   project: Schema.string().volatile(),
   location: Schema.string().default(DEFAULT_LOCATION).volatile(),
@@ -164,16 +169,19 @@ export const Config = Schema.object({
   contextWindow: Schema.number().step(1).min(1).default(DEFAULT_CONTEXT_WINDOW).volatile(),
   maxTokens: Schema.number().step(1).min(1).default(DEFAULT_MAX_TOKENS).volatile(),
   streamIdleTimeoutMs: Schema.number().min(Number.MIN_VALUE).max(MAX_TIMER_DELAY_MS).default(DEFAULT_STREAM_IDLE_TIMEOUT_MS).volatile(),
+  reasoningEffort: Schema.string().default('medium').volatile(),
   revalidatedAt: Schema.string().volatile(),
 })
 
-/** Validated configuration plus the file it was read from. */
+/** Validated configuration plus the credential source it was read from. */
 interface ResolvedConfig {
   readonly anthropic: VertexAnthropicConfig
   readonly gemini: GeminiAdapterConfig
-  readonly deepseek: DeepSeekAdapterConfig
+  readonly deepseek: DeepSeekAdapterConfig | undefined
+  /** Vertex AI API key, when configured. */
+  readonly apiKey?: string
   /** Absolute path of the service-account file, for the mount log line. */
-  readonly serviceAccountFile: string
+  readonly serviceAccountFile?: string
 }
 
 /**
@@ -195,27 +203,31 @@ export function resolveConfig(config: Options = {}, env: NodeJS.ProcessEnv = pro
   // Volatile.get() returns VolatileSnapshot<T> which for primitives is T
   const getValue = <T>(v: Volatile<T> | undefined): T | undefined => v?.get() as unknown as T | undefined
 
-  const serviceAccountFile = getValue(filled.serviceAccountFile) ?? env['GOOGLE_APPLICATION_CREDENTIALS']
-  if (serviceAccountFile === undefined || serviceAccountFile.trim().length === 0) {
+  const apiKey = (getValue(filled.apiKey) ?? (getValue(filled.serviceAccountFile) ? undefined : env['GOOGLE_CLOUD_API_KEY']))?.trim() || undefined
+  const serviceAccountFile = getValue(filled.serviceAccountFile) ?? (apiKey !== undefined ? undefined : env['GOOGLE_APPLICATION_CREDENTIALS'])
+  if (apiKey === undefined && (serviceAccountFile === undefined || serviceAccountFile.trim().length === 0)) {
     throw new Error(
-      'google-vertex: no service account configured: set serviceAccountFile in this plugin\'s row,'
-      + ' or export GOOGLE_APPLICATION_CREDENTIALS to a service-account JSON path',
+      'google-vertex: no credentials configured: set apiKey or serviceAccountFile in this plugin\'s row,'
+      + ' or export GOOGLE_CLOUD_API_KEY / GOOGLE_APPLICATION_CREDENTIALS',
     )
   }
-  const serviceAccount = loadServiceAccount(serviceAccountFile)
+  const serviceAccount = serviceAccountFile !== undefined && serviceAccountFile.trim().length > 0
+    ? loadServiceAccount(serviceAccountFile)
+    : undefined
 
   const project = getValue(filled.project)
     ?? env['GOOGLE_CLOUD_PROJECT']
     ?? env['GCLOUD_PROJECT']
-    ?? serviceAccount.project_id
-  if (project === undefined || project.trim().length === 0) {
+    ?? serviceAccount?.project_id
+    ?? (apiKey !== undefined ? '' : undefined)
+  if (project === undefined || (apiKey === undefined && project.trim().length === 0)) {
     throw new Error(
       `google-vertex: no project configured: set project in this plugin's row, or export`
       + ` GOOGLE_CLOUD_PROJECT, or use a service-account file that carries "project_id"`,
     )
   }
 
-  const location = getValue(filled.location) ?? env['GOOGLE_CLOUD_LOCATION'] ?? DEFAULT_LOCATION
+  const location = config.location ?? env['GOOGLE_CLOUD_LOCATION'] ?? DEFAULT_LOCATION
   if (location.trim().length === 0 || !/^[a-z0-9-]+$/.test(location)) {
     throw new Error(`google-vertex: location "${location}" is not a valid Vertex region`)
   }
@@ -253,7 +265,22 @@ export function resolveConfig(config: Options = {}, env: NodeJS.ProcessEnv = pro
   const maxTokens = getValue(filled.maxTokens) ?? DEFAULT_MAX_TOKENS
   const streamIdleTimeoutMs = getValue(filled.streamIdleTimeoutMs) ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS
 
+  // Express/API-key mode has no service account, so the DeepSeek adapters are
+  // never mounted; leave the section unset rather than fabricate one.
+  const deepseek: DeepSeekAdapterConfig | undefined = serviceAccount === undefined
+    ? undefined
+    : {
+        serviceAccount,
+        project,
+        location,
+        models: deepseekModels,
+        contextWindow: DEFAULT_DEEPSEEK_CONTEXT_WINDOW,
+        maxTokens: DEFAULT_DEEPSEEK_MAX_TOKENS,
+        streamIdleTimeoutMs,
+      }
+
   return {
+    apiKey,
     serviceAccountFile,
     anthropic: {
       serviceAccount,
@@ -265,33 +292,28 @@ export function resolveConfig(config: Options = {}, env: NodeJS.ProcessEnv = pro
       streamIdleTimeoutMs,
     },
     gemini: {
+      apiKey,
       serviceAccount,
       project,
       location,
       models: geminiModels,
       maxTokens: DEFAULT_GEMINI_MAX_TOKENS,
       streamIdleTimeoutMs,
+      reasoningEffort: getValue(filled.reasoningEffort) ?? 'medium',
     },
-    deepseek: {
-      serviceAccount,
-      project,
-      location,
-      models: deepseekModels,
-      contextWindow: DEFAULT_DEEPSEEK_CONTEXT_WINDOW,
-      maxTokens: DEFAULT_DEEPSEEK_MAX_TOKENS,
-      streamIdleTimeoutMs,
-    },
+    deepseek,
   }
 }
 
 /**
- * Mount all three adapters.
+ * Mount the configured adapters.
  * @param ctx - host context; `ctx.llm` must be mounted (`inject` guarantees it).
  * @param config - this plugin's row, as the schema emits it.
  */
 export function apply(ctx: HostContext, config: Config): void {
   // Track adapter disposables for cleanup on config change
   let disposables: (() => void)[] = []
+  let current: { invalidateModels(): void }[] = []
 
   // Helper to unwrap volatile refs
   const getValue = <T>(v: Volatile<T> | undefined): T | undefined => v?.get() as unknown as T | undefined
@@ -303,6 +325,7 @@ export function apply(ctx: HostContext, config: Config): void {
       dispose()
     }
     disposables = []
+    current = []
 
     // The volatile stamp stays a live reference: the schema refuses one, and the
     // host never reads the value, so the plain row is what gets resolved.
@@ -310,6 +333,7 @@ export function apply(ctx: HostContext, config: Config): void {
 
     // Create unwrapped config for resolveConfig (which expects plain values)
     const unwrappedConfig: Options = {
+      apiKey: getValue(row.apiKey),
       serviceAccountFile: getValue(row.serviceAccountFile),
       project: getValue(row.project),
       location: getValue(row.location),
@@ -319,6 +343,7 @@ export function apply(ctx: HostContext, config: Config): void {
       contextWindow: getValue(row.contextWindow),
       maxTokens: getValue(row.maxTokens),
       streamIdleTimeoutMs: getValue(row.streamIdleTimeoutMs),
+      reasoningEffort: getValue(row.reasoningEffort),
     }
 
     const resolved = resolveConfig(unwrappedConfig)
@@ -328,47 +353,81 @@ export function apply(ctx: HostContext, config: Config): void {
     // by configuration. An empty or omitted list enables live discovery.
     const fetchFn: (input: string, init: RequestInit) => Promise<Response>
       = (input, init) => globalThis.fetch(input, init)
-    const tokenSource = new ServiceAccountTokens(anthropic.serviceAccount, { fetch: fetchFn })
+    const tokenSource = anthropic.serviceAccount
+      ? new ServiceAccountTokens(anthropic.serviceAccount, { fetch: fetchFn })
+      : undefined
 
-    // Check pinned status using unwrapped values
     const modelsArray = getValue(row.models)
     const pinnedClaude = modelsArray !== undefined && modelsArray.length > 0
-    const discoverClaude = pinnedClaude
+    const discoverClaude = pinnedClaude || tokenSource === undefined
       ? undefined
       : () => fetchClaudeModels(anthropic.location, tokenSource, fetchFn, AbortSignal.timeout(Math.ceil(anthropic.streamIdleTimeoutMs)))
 
     const geminiModelsArray = getValue(row.geminiModels)
     const pinnedGemini = geminiModelsArray !== undefined && geminiModelsArray.length > 0
-    const discoverGemini = pinnedGemini
+    // Express API keys do not support the v1beta1 publisher model list endpoint (401 UNAUTHENTICATED).
+    const discoverGemini = pinnedGemini || gemini.apiKey !== undefined || tokenSource === undefined
       ? undefined
       : () => fetchGeminiModels(gemini.location, tokenSource, fetchFn, AbortSignal.timeout(Math.ceil(gemini.streamIdleTimeoutMs)))
 
     const deepseekModelsArray = getValue(row.deepseekModels)
     const pinnedDeepSeek = deepseekModelsArray !== undefined && deepseekModelsArray.length > 0
-    const discoverDeepSeek = pinnedDeepSeek
+    const discoverDeepSeek = pinnedDeepSeek || tokenSource === undefined || deepseek === undefined
       ? undefined
       : () => fetchDeepSeekModels(tokenSource, fetchFn, AbortSignal.timeout(Math.ceil(deepseek.streamIdleTimeoutMs)))
 
-    const anthropicAdapter = new GoogleVertexAnthropicAdapter(anthropic, discoverClaude === undefined ? {} : { discover: discoverClaude })
-    const geminiAdapter = new GoogleVertexGeminiAdapter(gemini, discoverGemini === undefined ? {} : { discover: discoverGemini })
-    const deepseekAdapter = new GoogleVertexDeepSeekAdapter(deepseek, discoverDeepSeek === undefined ? {} : { discover: discoverDeepSeek })
+    if (tokenSource !== undefined) {
+      const anthropicAdapter = new GoogleVertexAnthropicAdapter(anthropic, discoverClaude === undefined ? {} : { discover: discoverClaude })
+      disposables.push(ctx.llm.registerAdapter([PROVIDER], anthropicAdapter))
+      current.push(anthropicAdapter)
+    }
 
-    disposables.push(ctx.llm.registerAdapter([PROVIDER], anthropicAdapter))
+    const geminiAdapter = new GoogleVertexGeminiAdapter(gemini, {
+      ...discoverGemini === undefined ? {} : { discover: discoverGemini },
+      resolveAttachments: () => ctx.get?.('attachments'),
+    })
     disposables.push(ctx.llm.registerAdapter([GEMINI_PROVIDER], geminiAdapter))
-    disposables.push(ctx.llm.registerAdapter([DEEPSEEK_PROVIDER], deepseekAdapter))
+    current.push(geminiAdapter)
+
+    if (tokenSource !== undefined && deepseek !== undefined) {
+      const deepseekAdapter = new GoogleVertexDeepSeekAdapter(deepseek, discoverDeepSeek === undefined ? {} : { discover: discoverDeepSeek })
+      disposables.push(ctx.llm.registerAdapter([DEEPSEEK_PROVIDER], deepseekAdapter))
+      current.push(deepseekAdapter)
+    }
+
+    const projectLabel = gemini.project.length > 0 ? `project ${gemini.project}` : 'express mode'
+    const authLabel = [
+      resolved.apiKey !== undefined ? 'apiKey' : undefined,
+      resolved.serviceAccountFile !== undefined ? `credentials ${resolved.serviceAccountFile}` : undefined,
+    ].filter(Boolean).join(' + ')
+    const registered = tokenSource !== undefined
+      ? `"${PROVIDER}", "${GEMINI_PROVIDER}", and "${DEEPSEEK_PROVIDER}"`
+      : `"${GEMINI_PROVIDER}"`
+    const modelSummary = [
+      tokenSource !== undefined ? `Claude: ${anthropic.models.map(model => model.id).join(', ')}${pinnedClaude ? '' : ' (+ live discovery)'}` : undefined,
+      `Gemini: ${gemini.models.map(model => model.id).join(', ')}${discoverGemini !== undefined ? ' (+ live discovery)' : ''}`,
+      deepseek !== undefined ? `DeepSeek: ${deepseek.models.map(model => model.id).join(', ')}${pinnedDeepSeek ? '' : ' (+ live discovery)'}` : undefined,
+    ].filter(Boolean).join('. ')
 
     ctx.logger.info(
-      `google-vertex: providers "${PROVIDER}", "${GEMINI_PROVIDER}", and "${DEEPSEEK_PROVIDER}" registered for project ${anthropic.project}`
-      + ` (location ${anthropic.location}, credentials ${resolved.serviceAccountFile})`
-      + `. Claude: ${anthropic.models.map(model => model.id).join(', ')}${pinnedClaude ? '' : ' (+ live discovery)'}`
-      + `. Gemini: ${gemini.models.map(model => model.id).join(', ')}${pinnedGemini ? '' : ' (+ live discovery)'}`
-      + `. DeepSeek: ${deepseek.models.map(model => model.id).join(', ')}${pinnedDeepSeek ? '' : ' (+ live discovery)'}`,
+      `google-vertex: providers ${registered} registered for ${projectLabel}`
+      + ` (location ${gemini.location}, ${authLabel}). ${modelSummary}`,
     )
   }
 
   // Install exactly one listener; re-registration must not add more listeners.
   if (typeof ctx.on === 'function') {
-    ctx.on('loader/volatile-update', () => registerAdapters())
+    ctx.on('loader/volatile-update', (changes?: unknown) => {
+      // A profile edit of only `revalidatedAt` just drops the cached catalogs;
+      // any other edit re-registers the adapters with the new configuration.
+      const refreshOnly = Array.isArray(changes) && changes.length > 0
+        && changes.every(path => Array.isArray(path) && path[0] === 'revalidatedAt')
+      if (refreshOnly) {
+        for (const adapter of current) adapter.invalidateModels()
+      } else {
+        registerAdapters()
+      }
+    })
   }
 
   // Initial registration
